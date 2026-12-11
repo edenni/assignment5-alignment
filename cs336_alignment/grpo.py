@@ -57,8 +57,11 @@ def grpo_train_step(
     labels = batch['labels']
     response_mask = batch['response_mask'].cuda()
 
-    raw_rewards, _ = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
+    raw_rewards, mean_forward_rewards = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
+    # print("raw_rewards", raw_rewards)
+    # print(mean_forward_rewards)
     normalized_rewards, _ = compute_group_normalized_rewards(raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer)
+    # print("normalized_rewards", normalized_rewards)
     normalized_rewards = normalized_rewards.cuda()
 
     # Backward in mini-batch

@@ -85,6 +85,12 @@ class VLLMServer:
             sampling_params=sampling_params,
             batch_size=batch_size,
         )
+    
+    def sleep(self):
+        _http_json('POST', f"{self.base_url}/sleep", timeout=10)
+    
+    def wakeup(self):
+        _http_json('POST', f"{self.base_url}/wake_up", timeout=10)
 
 
 def _http_json(method: str, url: str, payload: dict | None = None, timeout: int = 60) -> dict:
@@ -127,6 +133,8 @@ def start_server(
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
     env["VLLM_SERVER_DEV_MODE"] = "1"
     env["VLLM_LOGGING_LEVEL"] = logging_level
+    env['NCCL_DEBUG'] = "WARN"
+    env['VLLM_ALLOW_INSECURE_SERIALIZATION'] = "1"
     command = [
         "vllm",
         "serve",
@@ -145,9 +153,12 @@ def start_server(
         "--tensor-parallel-size",
         "1",
         "--weight-transfer-config",
-        json.dumps({"backend": "nccl"}),
+        json.dumps({"backend": "ipc"}),
         "--load-format",
         load_format,
+        "--attention-backend",
+        "TRITON_ATTN",
+        "--enable-sleep-mode"
     ]
     logger.info("Starting vLLM server: %s", " ".join(command))
     return subprocess.Popen(command, env=env, start_new_session=True)
@@ -220,43 +231,47 @@ def generate_completions(
 
 
 def init_weight_sync(vllm_base_url: str, policy_device: str):
-    from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
-    from vllm.utils.network_utils import get_ip, get_open_port
+    # from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+    # from vllm.utils.network_utils import get_ip, get_open_port
 
-    inference_world_size = _http_json("GET", f"{vllm_base_url}/get_world_size", timeout=10)["world_size"]
-    world_size = inference_world_size + 1
-    master_address = get_ip()
-    master_port = get_open_port()
-    init_info = {
-        "master_address": master_address,
-        "master_port": master_port,
-        "rank_offset": 1,
-        "world_size": world_size,
-    }
+    # inference_world_size = _http_json("GET", f"{vllm_base_url}/get_world_size", timeout=10)["world_size"]
+    # world_size = inference_world_size + 1
+    # master_address = get_ip()
+    # master_port = get_open_port()
+    # init_info = {
+    #     "master_address": master_address,
+    #     "master_port": master_port,
+    #     "rank_offset": 1,
+    #     "world_size": world_size,
+    # }
 
-    torch.cuda.set_device(torch.device(policy_device))
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        init_future = executor.submit(
-            _http_json,
-            "POST",
-            f"{vllm_base_url}/init_weight_transfer_engine",
-            {"init_info": init_info},
-            60,
-        )
-        weight_sync_group = NCCLWeightTransferEngine.trainer_init(
-            {
-                "master_address": master_address,
-                "master_port": master_port,
-                "world_size": world_size,
-            }
-        )
-        init_future.result()
+    # torch.cuda.set_device(torch.device(policy_device))
+    # with ThreadPoolExecutor(max_workers=1) as executor:
+    #     init_future = executor.submit(
+    #         _http_json,
+    #         "POST",
+    #         f"{vllm_base_url}/init_weight_transfer_engine",
+    #         {"init_info": init_info},
+    #         60,
+    #     )
+    #     weight_sync_group = NCCLWeightTransferEngine.trainer_init(
+    #         {
+    #             "master_address": master_address,
+    #             "master_port": master_port,
+    #             "world_size": world_size,
+    #         }
+    #     )
+    #     init_future.result()
 
-    return weight_sync_group
-
+    # return weight_sync_group
+    return True
 
 def sync_policy_weights(policy: torch.nn.Module, vllm_base_url: str, weight_sync_group) -> None:
     """Copy policy weights into vLLM and invalidate caches derived from old weights."""
+    from vllm.distributed.weight_transfer.ipc_engine import (
+        IPCTrainerSendWeightsArgs,
+        IPCWeightTransferEngine,
+    )
     from vllm.distributed.weight_transfer.nccl_engine import (
         NCCLTrainerSendWeightsArgs,
         NCCLWeightTransferEngine,
@@ -272,21 +287,26 @@ def sync_policy_weights(policy: torch.nn.Module, vllm_base_url: str, weight_sync
 
     torch.cuda.set_device(next(policy.parameters()).device)
     _http_json("POST", f"{vllm_base_url}/pause", timeout=60)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        update_future = executor.submit(
-            _http_json,
-            "POST",
-            f"{vllm_base_url}/update_weights",
-            {"update_info": update_info},
-            300,
-        )
-        NCCLWeightTransferEngine.trainer_send_weights(
-            iterator=iter(weights),
-            trainer_args=NCCLTrainerSendWeightsArgs(
-                group=weight_sync_group,
-                packed=True,
-            ),
-        )
-        update_future.result()
+    # with ThreadPoolExecutor(max_workers=1) as executor:
+    #     update_future = executor.submit(
+    #         _http_json,
+    #         "POST",
+    #         f"{vllm_base_url}/update_weights",
+    #         {"update_info": update_info},
+    #         300,
+    #     )
+    #     NCCLWeightTransferEngine.trainer_send_weights(
+    #         iterator=iter(weights),
+    #         trainer_args=NCCLTrainerSendWeightsArgs(
+    #             group=weight_sync_group,
+    #             packed=True,
+    #         ),
+    #     )
+    #     update_future.result()
+    IPCWeightTransferEngine.trainer_send_weights(
+        iterator=iter(weights),
+        trainer_args=IPCTrainerSendWeightsArgs(mode='http', url=vllm_base_url)
+    )
     _http_json("POST", f"{vllm_base_url}/reset_prefix_cache", timeout=60)
     _http_json("POST", f"{vllm_base_url}/resume", timeout=60)
+
